@@ -318,6 +318,30 @@ export const createJobSchema = z.object({
   tags: jobTagsSchema,
 });
 
+/**
+ * Body for `PATCH /api/jobs/:id`. Every field is optional but at least one must
+ * be sent, and omitted fields are left alone (so no default tags here).
+ */
+export const updateJobSchema = z
+  .object({
+    title: sanitizedTextSchema({ min: 3, max: 120 }),
+    description: sanitizedTextSchema({ min: 10, max: MAX_JOB_DESCRIPTION_LENGTH }),
+    expiresAt: z
+      .string()
+      .datetime()
+      .refine((value) => new Date(value).getTime() > Date.now(), "expiresAt must be in the future"),
+    tags: z
+      .array(
+        z
+          .string()
+          .refine(isSkillTag, `Tags must be one of: ${SKILL_TAG_SLUGS.join(", ")}`),
+      )
+      .max(MAX_JOB_TAGS)
+      .transform((tags) => [...new Set(tags)]),
+  })
+  .partial()
+  .refine((value) => Object.keys(value).length > 0, "Provide at least one field to update");
+
 export const assignJobSchema = z.object({
   freelancerAddress: z
     .string()

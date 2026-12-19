@@ -8,6 +8,7 @@
  * POST /api/jobs/:id/save          — bookmark a job
  * DELETE /api/jobs/:id/save        — remove a bookmark
  * POST /api/jobs                   — create a job (off-chain record; escrow funded separately)
+ * PATCH /api/jobs/:id              — client edits an unfunded, unassigned CREATED job
  * GET  /api/jobs/:id               — get single job with milestones
  * POST /api/jobs/:id/cancel        — client withdraws an unfunded CREATED job
  * PUT  /api/jobs/:id/assign        — client assigns a freelancer
@@ -37,6 +38,7 @@ import {
 } from "../lib/assets";
 import {
   createJobSchema,
+  updateJobSchema,
   createProposalSchema,
   createDeliverableSchema,
   replaceDeliverableSchema,
@@ -415,6 +417,58 @@ jobsRouter.post("/", requireAuth, idempotency(), validate(createJobSchema), asyn
     });
 
     res.status(201).json(job);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PATCH /api/jobs/:id
+//
+// Metadata edit for a job that has not been funded or assigned. Milestones are
+// not editable here; they go through the escrow update_milestones flow.
+jobsRouter.patch("/:id", requireAuth, validate(updateJobSchema), async (req, res, next) => {
+  try {
+    const { title, description, tags, expiresAt } = req.body as z.infer<
+      typeof updateJobSchema
+    >;
+
+    const updated = await withTransactionRetry(() =>
+      prisma.$transaction(
+        async (tx) => {
+          const job = await tx.job.findUnique({
+            where: { id: req.params.id },
+            include: { client: true },
+          });
+          if (!job) throw new AppError(404, "Job not found");
+
+          if (job.client.stellarAddress !== res.locals.stellarAddress) {
+            throw new AppError(403, "Only the client can edit this job");
+          }
+
+          if (
+            job.status !== "CREATED" ||
+            (job.escrowId !== null && job.escrowId !== undefined) ||
+            Boolean(job.freelancerId)
+          ) {
+            throw new AppError(409, "Only an unfunded, unassigned CREATED job can be edited");
+          }
+
+          return tx.job.update({
+            where: { id: job.id },
+            data: {
+              ...(title !== undefined && { title }),
+              ...(description !== undefined && { description }),
+              ...(tags !== undefined && { tags }),
+              ...(expiresAt !== undefined && { expiresAt: new Date(expiresAt) }),
+            },
+            include: { milestones: true },
+          });
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      ),
+    );
+
+    res.json(updated);
   } catch (err) {
     next(err);
   }

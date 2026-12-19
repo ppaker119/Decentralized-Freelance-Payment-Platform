@@ -116,6 +116,8 @@ pub enum DataKey {
     EscrowDispute(Address, u64),
     /// The only address `init` accepts as admin, set by the constructor.
     ExpectedAdmin,
+    /// Address a pending admin transfer is waiting on.
+    PendingAdmin,
     /// A proposed bytecode upgrade and the timestamp it becomes applicable.
     PendingCodeUpgrade,
 }
@@ -220,6 +222,34 @@ pub struct CodeUpgradeCancelled {
     pub cancelled_wasm_hash: BytesN<32>,
 }
 
+/// Admin proposed a new admin; it takes effect only once the proposed address
+/// accepts (see `docs/EVENTS.md`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferProposed {
+    #[topic]
+    pub admin: Address,
+    pub pending_admin: Address,
+}
+
+/// The proposed admin accepted and took over from the old admin.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferAccepted {
+    #[topic]
+    pub old_admin: Address,
+    pub new_admin: Address,
+}
+
+/// Admin cancelled a pending admin transfer.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferCancelled {
+    #[topic]
+    pub admin: Address,
+    pub pending_admin: Address,
+}
+
 /// Admin paused dispute operations.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -286,6 +316,8 @@ pub enum DisputeError {
     NoPendingCodeUpgrade = 19,
     /// The bytecode upgrade timelock has not elapsed yet.
     CodeUpgradeTimelockActive = 20,
+    /// There is no pending admin transfer to accept or cancel.
+    NoPendingAdmin = 21,
 }
 
 // ---------------------------------------------------------------------------
@@ -349,7 +381,7 @@ impl DisputeContract {
         arbitrators: Vec<Address>,
         threshold: u32,
     ) -> Result<(), DisputeError> {
-        let admin = Self::admin(&env)?;
+        let admin = Self::stored_admin(&env)?;
         admin.require_auth();
         Self::validate_panel(&env, &arbitrators, threshold)?;
 
@@ -386,7 +418,7 @@ impl DisputeContract {
     /// The threshold is unchanged and votes already cast stay valid, so a panel
     /// can grow while disputes are under review.
     pub fn add_arbitrator(env: Env, arbitrator: Address) -> Result<(), DisputeError> {
-        let admin = Self::admin(&env)?;
+        let admin = Self::stored_admin(&env)?;
         admin.require_auth();
         let mut panel: Vec<Address> = env
             .storage()
@@ -420,7 +452,7 @@ impl DisputeContract {
     /// compromised key cannot leave a lingering vote behind). Remaining members
     /// re-approve.
     pub fn remove_arbitrator(env: Env, arbitrator: Address) -> Result<(), DisputeError> {
-        let admin = Self::admin(&env)?;
+        let admin = Self::stored_admin(&env)?;
         admin.require_auth();
         let panel: Vec<Address> = env
             .storage()
@@ -476,7 +508,7 @@ impl DisputeContract {
 
     /// Change the approval threshold. Admin only.
     pub fn set_threshold(env: Env, threshold: u32) -> Result<(), DisputeError> {
-        let admin = Self::admin(&env)?;
+        let admin = Self::stored_admin(&env)?;
         admin.require_auth();
         let arbitrators: Vec<Address> = env
             .storage()
@@ -516,7 +548,7 @@ impl DisputeContract {
     /// network (`stellar contract install`); the host traps on apply if it is
     /// unknown. Emits `CodeUpgradeProposed`; [`pending_code_upgrade`] reads it back.
     pub fn set_code(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), DisputeError> {
-        let admin = Self::admin(&env)?;
+        let admin = Self::stored_admin(&env)?;
         admin.require_auth();
         let effective_at = env
             .ledger()
@@ -549,7 +581,7 @@ impl DisputeContract {
     /// Fails with `NoPendingCodeUpgrade` when nothing is staged and with
     /// `CodeUpgradeTimelockActive` before `effective_at`.
     pub fn apply_code_upgrade(env: Env) -> Result<(), DisputeError> {
-        let admin = Self::admin(&env)?;
+        let admin = Self::stored_admin(&env)?;
         admin.require_auth();
         let pending: PendingCodeUpgrade = env
             .storage()
@@ -576,7 +608,7 @@ impl DisputeContract {
 
     /// Cancel a pending bytecode upgrade. Admin only.
     pub fn cancel_code_upgrade(env: Env) -> Result<(), DisputeError> {
-        let admin = Self::admin(&env)?;
+        let admin = Self::stored_admin(&env)?;
         admin.require_auth();
         let pending: PendingCodeUpgrade = env
             .storage()
@@ -599,6 +631,91 @@ impl DisputeContract {
     /// Read the pending bytecode upgrade, if any (view).
     pub fn pending_code_upgrade(env: Env) -> Option<PendingCodeUpgrade> {
         env.storage().instance().get(&DataKey::PendingCodeUpgrade)
+    }
+
+    /// Current admin (view). Fails on an uninitialized instance.
+    pub fn admin(env: Env) -> Result<Address, DisputeError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(DisputeError::NotInitialized)
+    }
+
+    /// Address a pending admin transfer is waiting on, if any (view).
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// Step 1 of a two-step admin transfer: propose a new admin. Current admin
+    /// only. Proposing again replaces any earlier pending address.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), DisputeError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(DisputeError::NotInitialized)?;
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        Self::extend_instance(&env);
+
+        AdminTransferProposed {
+            admin,
+            pending_admin: new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Step 2: the proposed admin accepts and becomes the admin. The old admin
+    /// loses its privileges immediately.
+    pub fn accept_admin(env: Env) -> Result<(), DisputeError> {
+        let old_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(DisputeError::NotInitialized)?;
+        let new_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(DisputeError::NoPendingAdmin)?;
+        new_admin.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::extend_instance(&env);
+
+        AdminTransferAccepted {
+            old_admin,
+            new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a pending admin transfer. Current admin only.
+    pub fn cancel_admin_transfer(env: Env) -> Result<(), DisputeError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(DisputeError::NotInitialized)?;
+        admin.require_auth();
+        let pending_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(DisputeError::NoPendingAdmin)?;
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::extend_instance(&env);
+
+        AdminTransferCancelled {
+            admin,
+            pending_admin,
+        }
+        .publish(&env);
+        Ok(())
     }
 
     /// Pause or resume dispute operations. The first arbitrator is the admin.
@@ -986,7 +1103,7 @@ impl DisputeContract {
     // Internal helpers
     // -----------------------------------------------------------------------
 
-    fn admin(env: &Env) -> Result<Address, DisputeError> {
+    fn stored_admin(env: &Env) -> Result<Address, DisputeError> {
         env.storage()
             .instance()
             .get(&DataKey::Admin)

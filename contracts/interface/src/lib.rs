@@ -122,6 +122,8 @@ pub enum EscrowError {
     NoPendingCodeUpgrade = 29,
     /// The bytecode upgrade timelock has not elapsed yet.
     CodeUpgradeTimelockActive = 30,
+    /// There is no pending admin transfer to accept or cancel.
+    NoPendingAdmin = 31,
 }
 
 // ---------------------------------------------------------------------------

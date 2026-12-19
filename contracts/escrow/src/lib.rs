@@ -118,6 +118,8 @@ pub enum DataKey {
     DisputeBond(u64),
     /// The only address `init` accepts as admin, set by the constructor.
     ExpectedAdmin,
+    /// Address a pending admin transfer is waiting on.
+    PendingAdmin,
     /// Set once the admin has allowlisted a token. From then on `create` and
     /// `fund` accept only allowlisted tokens (see `set_allowed_token`).
     TokenAllowlistActive,
@@ -383,6 +385,34 @@ pub struct CodeUpgradeCancelled {
     #[topic]
     pub admin: Address,
     pub cancelled_wasm_hash: BytesN<32>,
+}
+
+/// Admin proposed a new admin; it takes effect only once the proposed address
+/// accepts (see `docs/EVENTS.md`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferProposed {
+    #[topic]
+    pub admin: Address,
+    pub pending_admin: Address,
+}
+
+/// The proposed admin accepted and took over from the old admin.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferAccepted {
+    #[topic]
+    pub old_admin: Address,
+    pub new_admin: Address,
+}
+
+/// Admin cancelled a pending admin transfer.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferCancelled {
+    #[topic]
+    pub admin: Address,
+    pub pending_admin: Address,
 }
 
 /// Admin paused escrow operations.
@@ -860,6 +890,91 @@ impl EscrowContract {
     /// Read the pending bytecode upgrade, if any (view).
     pub fn pending_code_upgrade(env: Env) -> Option<PendingCodeUpgrade> {
         env.storage().instance().get(&DataKey::PendingCodeUpgrade)
+    }
+
+    /// Current admin (view). Fails on an uninitialized instance.
+    pub fn admin(env: Env) -> Result<Address, EscrowError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)
+    }
+
+    /// Address a pending admin transfer is waiting on, if any (view).
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// Step 1 of a two-step admin transfer: propose a new admin. Current admin
+    /// only. Proposing again replaces any earlier pending address.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), EscrowError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        Self::extend_instance(&env);
+
+        AdminTransferProposed {
+            admin,
+            pending_admin: new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Step 2: the proposed admin accepts and becomes the admin. The old admin
+    /// loses its privileges immediately.
+    pub fn accept_admin(env: Env) -> Result<(), EscrowError> {
+        let old_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        let new_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(EscrowError::NoPendingAdmin)?;
+        new_admin.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::extend_instance(&env);
+
+        AdminTransferAccepted {
+            old_admin,
+            new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Cancel a pending admin transfer. Current admin only.
+    pub fn cancel_admin_transfer(env: Env) -> Result<(), EscrowError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin.require_auth();
+        let pending_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(EscrowError::NoPendingAdmin)?;
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::extend_instance(&env);
+
+        AdminTransferCancelled {
+            admin,
+            pending_admin,
+        }
+        .publish(&env);
+        Ok(())
     }
 
     /// Pause or resume escrow operations. Admin only.

@@ -117,6 +117,20 @@ function validateAmountInput(value: string, decimals: number): string | null {
   return null;
 }
 
+/** Longest escrow the contract accepts (MAX_ESCROW_DURATION_SECONDS). */
+const MAX_EXPIRY_DAYS = 365;
+
+/** Whole days between 1 and the contract maximum, or an error message. */
+function validateExpiryDays(value: string): string | null {
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return "Enter the expiry as a whole number of days.";
+  const days = Number(trimmed);
+  if (!Number.isSafeInteger(days) || days < 1 || days > MAX_EXPIRY_DAYS) {
+    return `Expiry must be between 1 and ${MAX_EXPIRY_DAYS} days.`;
+  }
+  return null;
+}
+
 /**
  * Base units for one row's raw input, treating anything that is not a plain
  * decimal (empty or mid-typing like `.`) as zero so the live total never throws.
@@ -313,6 +327,7 @@ export default function PostJob() {
 
   const amountErrors = rows.map((r) => validateAmountInput(r.amount, asset.decimals));
   const hasAmountError = amountErrors.some((err) => err !== null);
+  const expiryError = validateExpiryDays(expiryDays);
 
   // Live USD estimate for the whole job: sum each row's fiat value so the total
   // tracks milestone additions, edits and removals. `estimateFiat` returns null
@@ -521,15 +536,18 @@ export default function PostJob() {
       setRecordError("Fix the highlighted milestone amounts before submitting.");
       return;
     }
-    if (rows.some((r) => amountToBaseUnits(r.amount, asset.decimals) <= 0n)) return;
-    if (rows.some((r) => getDeadlineError(r.deadline) !== null)) return;
-
-    setRecordError(null);
-    const expiryDaysNum = Number(expiryDays);
-    if (!Number.isFinite(expiryDaysNum) || expiryDaysNum <= 0) {
-      setRecordError("Enter a valid expiry in days.");
+    if (rows.some((r) => amountToBaseUnits(r.amount, asset.decimals) <= 0n)) {
+      setRecordError("Enter an amount greater than zero for every milestone.");
       return;
     }
+    if (rows.some((r) => getDeadlineError(r.deadline) !== null)) return;
+    if (expiryError) {
+      setRecordError(expiryError);
+      return;
+    }
+
+    setRecordError(null);
+    const expiryDaysNum = Number(expiryDays.trim());
     const expirySeconds = Math.floor(Date.now() / 1000) + expiryDaysNum * 86400;
     const expiry = BigInt(expirySeconds);
     const expiresAt = new Date(expirySeconds * 1000).toISOString();
@@ -904,10 +922,20 @@ export default function PostJob() {
               id="post-job-expiry"
               type="number"
               min="1"
+              max={MAX_EXPIRY_DAYS}
+              step="1"
               value={expiryDays}
               onChange={(e) => setExpiryDays(e.target.value)}
+              aria-invalid={expiryError !== null}
+              aria-describedby={expiryError ? "post-job-expiry-error" : undefined}
             />
           </label>
+          {expiryError && (
+            <span id="post-job-expiry-error" className="error" role="alert">
+              {" "}
+              {expiryError}
+            </span>
+          )}
         </p>
 
         <button
@@ -918,7 +946,8 @@ export default function PostJob() {
             connecting ||
             !asset.contractId ||
             pendingEscrow !== null ||
-            hasAmountError
+            hasAmountError ||
+            expiryError !== null
           }
           aria-busy={isPending("create")}
         >
